@@ -195,14 +195,6 @@ object AaServiceDiscovery {
             defaultRes
         }
         val frameRate = if (AppSettings.frameRate(context) >= 60) FPS_60 else FPS_30
-        // Same principle as Custom resolution above: a manually-set DPI is
-        // still the owner's explicit choice, honoured in preview too --
-        // only the *auto* case gets overridden with the phone's own density.
-        val density = if (preview && AppSettings.videoDpiAuto(context)) {
-            context.resources.displayMetrics.densityDpi
-        } else {
-            AppSettings.videoDpi(context, resolution.width, resolution.height)
-        }
         // Advertise the touchscreen at the CONTENT size, not the full video
         // frame -- confirmed from mrmees/open-android-auto's own docs
         // (docs/video-resolution.md, GPL-3.0, facts only): "Touches in the
@@ -225,10 +217,27 @@ object AaServiceDiscovery {
         val (widthMargin, heightMargin) = if (AppSettings.aaAutoCrop(context) && AppSettings.aaFillMode(context) == AppSettings.AaFillMode.FIT) {
             autoMargin(resolution, dev.caraalink.link.CarScreenInfo.width, dev.caraalink.link.CarScreenInfo.height)
         } else 0 to 0
+        // BUG FIX: density was computed from the full resolution.width/
+        // height, blind to widthMargin/heightMargin -- it came out the same
+        // whether the margin was 0 or 240px, because the margin never
+        // entered the formula. On an ultrawide CarbitLink panel (1920x720)
+        // this sends AA a 1280x720 buffer with a 240px height margin (real
+        // visible content 1280x480), but density was computed for the full
+        // 720px-tall buffer AA never actually shows -- so AA lays out its
+        // UI for a canvas bigger than what the car displays, and that UI
+        // gets squeezed into the real (smaller) content area. Using the
+        // post-margin content dimensions here instead is what actually
+        // matches what ends up on screen.
+        val contentWidth = (resolution.width - widthMargin).coerceAtLeast(1)
+        val contentHeight = (resolution.height - heightMargin).coerceAtLeast(1)
+        val density = if (preview && AppSettings.videoDpiAuto(context)) {
+            context.resources.displayMetrics.densityDpi
+        } else {
+            AppSettings.videoDpi(context, contentWidth, contentHeight)
+        }
         return Config(
             resolution = resolution, frameRate = frameRate, density = density,
-            touchWidth = (resolution.width - widthMargin).coerceAtLeast(1),
-            touchHeight = (resolution.height - heightMargin).coerceAtLeast(1),
+            touchWidth = contentWidth, touchHeight = contentHeight,
             widthMargin = widthMargin, heightMargin = heightMargin,
             phoneMediaAudio = AppSettings.aaAudioRoute(context) == AppSettings.AaAudioRoute.PHONE_DIRECT,
         )
@@ -252,7 +261,7 @@ object AaServiceDiscovery {
         if (carWidth <= 0 || carHeight <= 0) return 0 to 0
         val carAspect = carWidth.toFloat() / carHeight
         val resAspect = resolution.width.toFloat() / resolution.height
-        return when {
+        val (rawWidthMargin, rawHeightMargin) = when {
             resAspect > carAspect + ASPECT_EPSILON -> {
                 // Video is wider than the car's panel -- crop width.
                 val desiredWidth = (resolution.height * carAspect).toInt()
@@ -265,9 +274,21 @@ object AaServiceDiscovery {
             }
             else -> 0 to 0 // already a near-exact aspect match, nothing to crop
         }
+        // BUG FIX: a margin reaching the full dimension produces a
+        // zero/negative content area, which crashes in gearhead's own
+        // VirtualDisplayConfig.Builder with "IllegalArgumentException:
+        // Virtual display width must be positive" (confirmed live via
+        // logcat) -- AA gets no video at all when that happens. Floor the
+        // margin well short of the full dimension so there's always some
+        // visible content left, however degenerate the car's own aspect
+        // ratio turns out to be.
+        val maxWidthMargin = (resolution.width - MIN_AA_CONTENT_PX).coerceAtLeast(0)
+        val maxHeightMargin = (resolution.height - MIN_AA_CONTENT_PX).coerceAtLeast(0)
+        return rawWidthMargin.coerceIn(0, maxWidthMargin) to rawHeightMargin.coerceIn(0, maxHeightMargin)
     }
 
     private const val ASPECT_EPSILON = 0.01f
+    private const val MIN_AA_CONTENT_PX = 32
 
     /**
      * Serialized `ServiceDiscoveryResponse`. Deliberately minimal: a video
